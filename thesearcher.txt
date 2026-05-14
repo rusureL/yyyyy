@@ -1,0 +1,218 @@
+import discord
+from discord.ext import commands
+from discord import app_commands
+import asyncpraw
+import random
+import aiohttp
+import os
+import re
+from typing import Optional
+
+# ── Config ──────────────────────────────────────────────────────────────────
+DISCORD_TOKEN = "(hidden)"
+REDDIT_CLIENT_ID = "(hidden)"
+REDDIT_CLIENT_SECRET = "(hidden)"
+REDDIT_USER_AGENT = "DiscordRedditBot/1.0"
+# ────────────────────────────────────────────────────────────────────────────
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+# ── Reddit helpers ───────────────────────────────────────────────────────────
+
+def make_reddit():
+    return asyncpraw.Reddit(
+        client_id=REDDIT_CLIENT_ID,
+        client_secret=REDDIT_CLIENT_SECRET,
+        user_agent=REDDIT_USER_AGENT,
+    )
+
+
+def is_image(post) -> bool:
+    url = post.url or ""
+    return (
+        url.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp"))
+        or getattr(post, "post_hint", "") == "image"
+        or (hasattr(post, "preview") and not getattr(post, "is_video", False))
+    )
+
+
+def is_video(post) -> bool:
+    return (
+        getattr(post, "is_video", False)
+        or getattr(post, "post_hint", "") == "hosted:video"
+        or (post.url and "v.redd.it" in post.url)
+        or (post.url and post.url.lower().endswith((".mp4", ".webm", ".mov")))
+    )
+
+
+def get_video_url(post) -> Optional[str]:
+    """Try to get a direct video URL from a Reddit post."""
+    media = getattr(post, "media", None)
+    if media:
+        reddit_video = media.get("reddit_video", {})
+        if reddit_video:
+            return reddit_video.get("fallback_url") or reddit_video.get("hls_url")
+    if post.url and post.url.lower().endswith((".mp4", ".webm", ".mov")):
+        return post.url
+    return post.url  # fallback
+
+
+async def fetch_posts(subreddit_name: str, media_type: Optional[str], keyword: Optional[str], limit: int = 200):
+    """
+    Fetch posts from a subreddit filtered by media_type and keyword.
+    Returns a list of matching asyncpraw Submission objects.
+    """
+    async with make_reddit() as reddit:
+        subreddit = await reddit.subreddit(subreddit_name)
+        results = []
+        try:
+            async for post in subreddit.hot(limit=limit):
+                if post.stickied:
+                    continue
+
+                # Filter by keyword in title
+                if keyword and keyword.lower() not in post.title.lower():
+                    continue
+
+                # Filter by media type
+                if media_type == "image" and not is_image(post):
+                    continue
+                if media_type == "video" and not is_video(post):
+                    continue
+
+                results.append(post)
+        except Exception as e:
+            print(f"Error fetching posts: {e}")
+    return results
+
+
+def build_embed(post, subreddit_name: str) -> tuple[discord.Embed, Optional[str]]:
+    """
+    Build a Discord embed for a Reddit post.
+    Returns (embed, video_url_or_none).
+    """
+    embed = discord.Embed(
+        title=post.title[:256],
+        url=f"https://reddit.com{post.permalink}",
+        color=0xFF4500,
+    )
+    embed.set_footer(text=f"r/{subreddit_name}  •  👍 {post.score:,}  •  💬 {post.num_comments:,}")
+    embed.set_author(name=f"u/{post.author}" if post.author else "u/[deleted]")
+
+    video_url = None
+
+    if is_video(post):
+        video_url = get_video_url(post)
+        embed.description = f"🎬 **Video post** — [Open on Reddit]({post.url})"
+        # Set thumbnail from preview if available
+        try:
+            thumb = post.preview["images"][0]["resolutions"][-1]["url"].replace("&amp;", "&")
+            embed.set_image(url=thumb)
+        except Exception:
+            pass
+    elif is_image(post):
+        img_url = post.url.replace("&amp;", "&")
+        embed.set_image(url=img_url)
+    else:
+        embed.description = post.url
+
+    return embed, video_url
+
+
+# ── Persistent "Roll again" view ─────────────────────────────────────────────
+
+class RollAgainView(discord.ui.View):
+    def __init__(self, subreddit: str, media_type: Optional[str], keyword: Optional[str]):
+        super().__init__(timeout=None)  # buttons never expire
+        self.subreddit = subreddit
+        self.media_type = media_type
+        self.keyword = keyword
+
+    @discord.ui.button(label="⏪", style=discord.ButtonStyle.secondary)
+    async def roll_again(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(thinking=True)
+
+        posts = await fetch_posts(self.subreddit, self.media_type, self.keyword)
+        if not posts:
+            await interaction.followup.send(
+                "😕 Couldn't find any matching posts. Try different settings.",
+                ephemeral=True,
+            )
+            return
+
+        post = random.choice(posts)
+        embed, video_url = build_embed(post, self.subreddit)
+        view = RollAgainView(self.subreddit, self.media_type, self.keyword)
+
+        if video_url:
+            await interaction.followup.send(content=video_url, embed=embed, view=view)
+        else:
+            await interaction.followup.send(embed=embed, view=view)
+
+
+# ── Slash command ─────────────────────────────────────────────────────────────
+
+@bot.tree.command(name="get", description="Get a post from a subreddit")
+@app_commands.describe(
+    subreddit="The subreddit name (without r/)",
+    media_type="Optional: 'video' or 'picture'",
+    search="Optional: keyword to search for in post titles",
+)
+@app_commands.choices(media_type=[
+    app_commands.Choice(name="video", value="video"),
+    app_commands.Choice(name="picture", value="picture"),
+])
+async def get_command(
+    interaction: discord.Interaction,
+    subreddit: str,
+    media_type: Optional[app_commands.Choice[str]] = None,
+    search: Optional[str] = None,
+):
+    # Strip leading "r/" if user typed it
+    subreddit = re.sub(r"^r/", "", subreddit.strip(), flags=re.IGNORECASE)
+
+    media_str = None
+    if media_type:
+        media_str = "image" if media_type.value == "picture" else "video"
+
+    await interaction.response.defer(thinking=True)
+
+    posts = await fetch_posts(subreddit, media_str, search)
+
+    if not posts:
+        tip = ""
+        if search:
+            tip = f" with keyword **{search}**"
+        if media_str:
+            tip += f" of type **{media_str}**"
+        await interaction.followup.send(
+            f"😕 No posts found in **r/{subreddit}**{tip}.\n"
+            "Check the subreddit name or try different filters."
+        )
+        return
+
+    post = random.choice(posts)
+    embed, video_url = build_embed(post, subreddit)
+    view = RollAgainView(subreddit, media_str, search)
+
+    if video_url:
+        await interaction.followup.send(content=video_url, embed=embed, view=view)
+    else:
+        await interaction.followup.send(embed=embed, view=view)
+
+
+# ── Bot events ────────────────────────────────────────────────────────────────
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} ({bot.user.id})")
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} slash command(s)")
+    except Exception as e:
+        print(f"Failed to sync commands: {e}")
+
+
+bot.run(DISCORD_TOKEN)
